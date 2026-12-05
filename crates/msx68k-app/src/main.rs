@@ -22,9 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fmpack::util::{RegEvent, SampleEvent};
 use msx68k_bus::vm_thread::{Pace, VmThread};
 use msx68k_bus::{
-    AdpcmSampleEvent, CpuModel, CpuSpeedMode, FrameBudget, GdbServer, OpmRegEvent, OpmSynthMode,
+    CpuModel, CpuSpeedMode, FrameBudget, GdbServer, OpmSynthMode,
     VmConfig, VmEvent, X68kVm,
 };
 use msx68k_vicon::{
@@ -561,8 +562,8 @@ struct Msx68kApp {
     vsync: bool,
     audio: audio::AudioOutput,
     audio_scratch: Vec<(i16, i16)>,
-    audio_events: Vec<OpmRegEvent>,
-    adpcm_events: Vec<AdpcmSampleEvent>,
+    audio_events: Vec<RegEvent>,
+    adpcm_events: Vec<SampleEvent>,
 }
 
 impl Msx68kApp {

@@ -1,50 +1,15 @@
 //! X68000 Oki MSM6258V ADPCM voice synthesizer (`$E92000`–`$E93FFF`, DMAC Channel 3).
 //!
-//! Wraps [`fmpack::adpcm::Msm6258v`] and [`fmpack::adpcm::BiquadLpf`] with X68000's PPI Port C
+//! Wraps [`fmpack::adpcm::Msm6258v`] and [`fmpack::util::BiquadLpf`] with X68000's PPI Port C
 //! pan/rate/clock decoding, odd-byte bus fault semantics, and 62.5 kHz stereo mixing.
 
 use std::f32::consts::TAU;
 
-use fmpack::adpcm::{BiquadLpf, Msm6258v};
+use fmpack::adpcm::Msm6258v;
+use fmpack::util::{BiquadLpf, SampleEvent, StereoMixer, GAIN_UNITY};
 use msx68k_cpu::BusFault;
 
 use crate::opm::{OpmSynthMode, CYCLES_PER_SAMPLE_10MHZ, OPM_SAMPLE_RATE};
-
-/// Timestamped ADPCM output level change for offloaded audio-thread mixing.
-pub type AdpcmSampleEvent = fmpack::util::SampleEvent;
-
-/// X68000 2nd-order Butterworth biquad low-pass filter (`fc = 6,800 Hz`, `fs = 62,500 Hz`).
-///
-/// Thin wrapper over [`fmpack::adpcm::BiquadLpf::x68000_adpcm_62500hz`].
-#[derive(Debug, Clone, Copy)]
-pub struct AdpcmLpf(BiquadLpf);
-
-impl Default for AdpcmLpf {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AdpcmLpf {
-    pub const fn new() -> Self {
-        Self(BiquadLpf::x68000_adpcm_62500hz())
-    }
-
-    #[inline]
-    pub fn reset(&mut self) {
-        self.0.reset();
-    }
-
-    #[inline]
-    pub const fn is_settled(&self) -> bool {
-        self.0.is_settled()
-    }
-
-    #[inline]
-    pub fn process(&mut self, input: i16) -> i16 {
-        self.0.process(input)
-    }
-}
 
 /// Optional CRT flyback horizontal-deflection whine synthesizer.
 ///
@@ -176,11 +141,11 @@ pub struct Adpcm {
     current_mono: i16,
     current_lr: (i16, i16),
     lpf_enabled: bool,
-    lpf: AdpcmLpf,
+    lpf: BiquadLpf,
     audio_enabled: bool,
     synth_mode: OpmSynthMode,
     samples: Vec<(i16, i16)>,
-    events: Vec<AdpcmSampleEvent>,
+    events: Vec<SampleEvent>,
 }
 
 impl Default for Adpcm {
@@ -202,7 +167,7 @@ impl Adpcm {
             current_mono: 0,
             current_lr: (0, 0),
             lpf_enabled: true,
-            lpf: AdpcmLpf::new(),
+            lpf: BiquadLpf::x68000_adpcm_62500hz(),
             audio_enabled: false,
             synth_mode: OpmSynthMode::Inline,
             samples: Vec::new(),
@@ -301,7 +266,7 @@ impl Adpcm {
                 if self.core.step_sample().is_some() {
                     self.refresh_lr();
                     if self.audio_enabled && self.synth_mode == OpmSynthMode::Offload {
-                        self.events.push(AdpcmSampleEvent::new(
+                        self.events.push(SampleEvent::new(
                             self.sample_clock,
                             self.current_lr.0,
                             self.current_lr.1,
@@ -350,22 +315,26 @@ impl Adpcm {
     }
 
     /// Mixes accumulated 62.5 kHz ADPCM samples into `opm_out` at a 0.50:0.50 full-scale ratio
-    /// (OPM `>> 1` + ADPCM `signal << 3`), aligning to `opm_out`'s length.
+    /// (OPM `0.5x` + ADPCM `signal << 3`), aligning to `opm_out`'s length.
     pub fn mix_into(&mut self, opm_out: &mut [(i16, i16)]) {
         let n = self.samples.len().min(opm_out.len());
-        for (dst, &(al, ar)) in opm_out[..n].iter_mut().zip(&self.samples[..n]) {
-            dst.0 = (dst.0 >> 1).saturating_add(al);
-            dst.1 = (dst.1 >> 1).saturating_add(ar);
+        let mut mixer = StereoMixer::new();
+        for (dst, &adpcm) in opm_out[..n].iter_mut().zip(&self.samples[..n]) {
+            mixer.clear();
+            mixer.add_stereo(*dst, GAIN_UNITY / 2);
+            mixer.add_stereo(adpcm, GAIN_UNITY);
+            *dst = mixer.finish();
         }
         for dst in &mut opm_out[n..] {
-            dst.0 >>= 1;
-            dst.1 >>= 1;
+            mixer.clear();
+            mixer.add_stereo(*dst, GAIN_UNITY / 2);
+            *dst = mixer.finish();
         }
         self.samples.drain(..n);
     }
 
     /// Drains timestamped ADPCM level changes for `Offload` mode.
-    pub fn take_events(&mut self, out: &mut Vec<AdpcmSampleEvent>) {
+    pub fn take_events(&mut self, out: &mut Vec<SampleEvent>) {
         out.append(&mut self.events);
     }
 
@@ -398,8 +367,7 @@ impl Adpcm {
                 self.sample_sub = 0;
                 self.refresh_lr();
                 if self.audio_enabled && self.synth_mode == OpmSynthMode::Offload {
-                    self.events
-                        .push(AdpcmSampleEvent::new(self.sample_clock, 0, 0));
+                    self.events.push(SampleEvent::new(self.sample_clock, 0, 0));
                 }
             } else if (val & 0x02) != 0 {
                 self.sample_sub = 0;

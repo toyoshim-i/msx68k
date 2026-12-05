@@ -11,9 +11,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use fmpack::opm::Opm as CoreOpm;
-use fmpack::util::{EventPlayer, RationalResampler, SampleEventPlayer};
-use msx68k_bus::adpcm::{AdpcmLpf, AdpcmSampleEvent, CrtWhineSynth};
-use msx68k_bus::opm::{OpmRegEvent, OpmSynthMode, OPM_SAMPLE_RATE};
+use fmpack::util::{
+    BiquadLpf, EventPlayer, RationalResampler, RegEvent, SampleEvent, SampleEventPlayer,
+    StereoMixer, GAIN_UNITY,
+};
+use msx68k_bus::adpcm::CrtWhineSynth;
+use msx68k_bus::opm::{OpmSynthMode, OPM_SAMPLE_RATE};
 
 /// Host audio output sample rate (Hz).
 pub const HOST_SAMPLE_RATE: u32 = 48_000;
@@ -30,8 +33,8 @@ const CHUNK_FRAMES: usize = 480;
 struct SharedAudio {
     mode: OpmSynthMode,
     queue: Mutex<VecDeque<(i16, i16)>>,
-    events: Mutex<VecDeque<OpmRegEvent>>,
-    adpcm_events: Mutex<VecDeque<AdpcmSampleEvent>>,
+    events: Mutex<VecDeque<RegEvent>>,
+    adpcm_events: Mutex<VecDeque<SampleEvent>>,
     produced_clock: AtomicU64,
     queued_samples: AtomicUsize,
     adpcm_lpf_enabled: AtomicBool,
@@ -191,8 +194,8 @@ impl AudioOutput {
     /// in `Offload` mode.
     pub fn push_events(
         &self,
-        events: &[OpmRegEvent],
-        adpcm_events: &[AdpcmSampleEvent],
+        events: &[RegEvent],
+        adpcm_events: &[SampleEvent],
         produced_clock: u64,
     ) {
         if !self.active {
@@ -227,8 +230,8 @@ fn audio_worker(stream: PulseSimpleStream, shared: Arc<SharedAudio>) {
     let mut buf = vec![0i16; CHUNK_FRAMES * 2];
     let mut opm_player = EventPlayer::with_capacity(CoreOpm::new(), 1024);
     let mut adpcm_player = SampleEventPlayer::with_capacity(1024);
-    let mut adpcm_lpf_l = AdpcmLpf::new();
-    let mut adpcm_lpf_r = AdpcmLpf::new();
+    let mut adpcm_lpf_l = BiquadLpf::x68000_adpcm_62500hz();
+    let mut adpcm_lpf_r = BiquadLpf::x68000_adpcm_62500hz();
     let mut prev_lpf_enabled = shared.adpcm_lpf_enabled.load(Ordering::Relaxed);
     let mut crt_whine = CrtWhineSynth::new(HOST_SAMPLE_RATE);
 
@@ -269,7 +272,7 @@ fn audio_worker(stream: PulseSimpleStream, shared: Arc<SharedAudio>) {
                             adpcm_lpf_l.reset();
                             adpcm_lpf_r.reset();
                         }
-                        let (al, ar) = if lpf_on {
+                        let adpcm_out = if lpf_on {
                             (
                                 adpcm_lpf_l.process(adpcm_lr.0),
                                 adpcm_lpf_r.process(adpcm_lr.1),
@@ -277,7 +280,10 @@ fn audio_worker(stream: PulseSimpleStream, shared: Arc<SharedAudio>) {
                         } else {
                             adpcm_lr
                         };
-                        Some(((ol >> 1).saturating_add(al), (or >> 1).saturating_add(ar)))
+                        let mut mixer = StereoMixer::new();
+                        mixer.add_stereo((ol, or), GAIN_UNITY / 2);
+                        mixer.add_stereo(adpcm_out, GAIN_UNITY);
+                        Some(mixer.finish())
                     },
                     &mut buf,
                 );

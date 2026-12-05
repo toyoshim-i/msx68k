@@ -58,8 +58,8 @@ pub use midi::{
 };
 pub use vmx68k::{VmEvent, VmWindowLayout};
 pub use vram_pages::{DirtyVramPages, VRAM_PAGE_BYTES};
-pub use adpcm::{Adpcm, AdpcmLpf, AdpcmSampleEvent};
-pub use opm::{OpmRegEvent, OpmSynthMode};
+pub use adpcm::Adpcm;
+pub use opm::OpmSynthMode;
 pub use peripherals::{Opm, Ppi, Rtc, Scc, SystemPort};
 pub use scsi::{
     build_bootable_sxwin_scsi_hdd, extract_files_from_xdf, parse_scsi_partitions,

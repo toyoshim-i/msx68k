@@ -768,13 +768,13 @@ impl X68kBus {
 
     /// Drains timestamped OPM register write events and returns the current 62,500 Hz sample clock.
     #[inline]
-    pub fn take_audio_events(&mut self, out: &mut Vec<crate::opm::OpmRegEvent>) -> u64 {
+    pub fn take_audio_events(&mut self, out: &mut Vec<fmpack::util::RegEvent>) -> u64 {
         self.opm.take_events(out)
     }
 
     /// Drains timestamped ADPCM level changes for `Offload` mode.
     #[inline]
-    pub fn take_adpcm_events(&mut self, out: &mut Vec<crate::adpcm::AdpcmSampleEvent>) {
+    pub fn take_adpcm_events(&mut self, out: &mut Vec<fmpack::util::SampleEvent>) {
         self.adpcm.take_events(out);
     }
 

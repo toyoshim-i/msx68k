@@ -5,7 +5,7 @@
 //! `CT2 -> FDC Ready` wiring, and `Inline` / `Offload` synthesis modes.
 
 use fmpack::opm::{Opm as CoreOpm, OPM_SAMPLE_RATE_4MHZ};
-use fmpack::util::ClockDivider;
+use fmpack::util::{ClockDivider, RegEvent};
 use msx68k_cpu::BusFault;
 
 /// 10 MHz CPU cycles per OPM native sample (`10_000_000 / 62_500 = 160`).
@@ -13,9 +13,6 @@ pub const CYCLES_PER_SAMPLE_10MHZ: u32 = 160;
 
 /// OPM native sample rate at X68000's 4.000 MHz master clock (`4_000_000 / 64`).
 pub const OPM_SAMPLE_RATE: u32 = OPM_SAMPLE_RATE_4MHZ;
-
-/// Timestamped OPM register write event for offloaded synthesis.
-pub type OpmRegEvent = fmpack::util::RegEvent;
 
 /// Where YM2151 FM synthesis runs relative to the VM execution thread.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
@@ -38,7 +35,7 @@ pub struct Opm {
     synth_mode: OpmSynthMode,
     sample_clock: u64,
     samples: Vec<(i16, i16)>,
-    events: Vec<OpmRegEvent>,
+    events: Vec<RegEvent>,
 }
 
 impl Default for Opm {
@@ -110,7 +107,7 @@ impl Opm {
 
     /// Drains timestamped register write events into `out` and returns the current 62.5 kHz
     /// sample clock (used in `Offload` mode).
-    pub fn take_events(&mut self, out: &mut Vec<OpmRegEvent>) -> u64 {
+    pub fn take_events(&mut self, out: &mut Vec<RegEvent>) -> u64 {
         out.append(&mut self.events);
         self.sample_clock
     }
@@ -235,7 +232,7 @@ impl Opm {
         } else if (a & 3) == 3 {
             if self.synth_mode == OpmSynthMode::Offload {
                 if self.audio_enabled {
-                    self.events.push(OpmRegEvent::port0(
+                    self.events.push(RegEvent::port0(
                         self.sample_clock,
                         self.core.addr_latch(),
                         val,
