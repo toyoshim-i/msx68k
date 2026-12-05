@@ -54,10 +54,10 @@ See also [GRAPHICS.md](GRAPHICS.md) for the planned graphics roadmap.
 ## 5. Sound & MIDI (ADPCM / OPM / YM3802)
 
 - **ADPCM Recording (`MSM6258V`, `$E92001` bit 2)**:
-  - Writing bit 2 sets `recording = true` in `crates/msx68k-bus/src/adpcm.rs`, but audio capture/encoding and DMAC Ch3 device-to-memory transfers are not implemented.
+  - Audio capture/encoding is not implemented in [`fmpack::adpcm::Msm6258v`](https://github.com/toyoshim-i/fmpack/blob/main/docs/ADPCM.md), and DMAC Ch3 device-to-memory transfers are not wired in `crates/msx68k-bus/src/adpcm.rs`.
   - Note: `Dmac::write_u8` (`crates/msx68k-bus/src/dmac.rs`) still checks `ch_idx != 0` for its `MSX68K_LOG_UNIMPLEMENTED` external-request diagnostic even though ADPCM Ch3 is now connected.
 - **OPM (`YM2151`) Hardware Edge Differences**:
-  - Documented in [OPM.md](OPM.md): YM3012 floating-point DAC quantization and L/R half-sample offset, test register `$01` bits other than LFO reset, CSM mode when `AR < 62`, TDM write pipeline latency, and Ch7 noise amplitude granularity.
+  - Delegated to [`fmpack`](https://github.com/toyoshim-i/fmpack/blob/main/docs/OPM.md): YM3012 floating-point DAC quantization and L/R half-sample offset, test register `$01` bits other than LFO reset, CSM mode when `AR < 62`, TDM write pipeline latency, and Ch7 noise amplitude granularity.
 - **CZ-6BM1 MIDI (`YM3802`) Advanced MCS Features**:
   - Core Tx/Rx FIFOs, interrupts, General Purpose Timer, and MIDI Clock Timer are implemented (`crates/msx68k-bus/src/midi.rs`); playback/click counter (IRQ bit 0), Break/Off-Line detection, and hardware MIDI thru/filter registers are not implemented.
 
