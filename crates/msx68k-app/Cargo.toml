@@ -11,6 +11,7 @@ name = "msx68k"
 path = "src/main.rs"
 
 [dependencies]
+fmpack.workspace = true
 msx68k-bus = { path = "../msx68k-bus" }
 msx68k-vicon = { path = "../msx68k-vicon" }
 wgpu = "24"

@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use fmpack::opm::Opm as CoreOpm;
+use fmpack::util::{EventPlayer, RationalResampler, SampleEventPlayer};
 use msx68k_bus::adpcm::{AdpcmLpf, AdpcmSampleEvent, CrtWhineSynth};
-use msx68k_bus::opm::{Opm, OpmRegEvent, OpmSynthMode, OPM_SAMPLE_RATE};
+use msx68k_bus::opm::{OpmRegEvent, OpmSynthMode, OPM_SAMPLE_RATE};
 
 /// Host audio output sample rate (Hz).
 pub const HOST_SAMPLE_RATE: u32 = 48_000;
@@ -22,65 +24,8 @@ pub const TARGET_OPM_SAMPLES: usize = 2_000;
 /// Maximum OPM sample backlog before dropping stale samples (~128 ms at 62,500 Hz).
 const MAX_OPM_SAMPLES: usize = 8_000;
 
-/// Exact rational resampling ratio: 62500 / 48000 = 125 / 96.
-const RESAMPLE_NUM: u32 = 125;
-const RESAMPLE_DEN: u32 = 96;
-
 /// Output chunk size written to the audio backend (~10 ms at 48,000 Hz).
 const CHUNK_FRAMES: usize = 480;
-
-/// Fixed-ratio rational linear resampler from 62,500 Hz OPM stereo PCM to 48,000 Hz.
-struct Resampler {
-    prev: (i16, i16),
-    curr: (i16, i16),
-    phase: u32,
-    primed: bool,
-}
-
-impl Resampler {
-    const fn new() -> Self {
-        Self {
-            prev: (0, 0),
-            curr: (0, 0),
-            phase: 0,
-            primed: false,
-        }
-    }
-
-    fn fill_chunk(&mut self, queue: &mut VecDeque<(i16, i16)>, out: &mut [i16]) {
-        self.fill_chunk_with(|| queue.pop_front(), out);
-    }
-
-    fn fill_chunk_with(&mut self, mut next_sample: impl FnMut() -> Option<(i16, i16)>, out: &mut [i16]) {
-        debug_assert_eq!(out.len() % 2, 0);
-        if !self.primed {
-            if let Some(first) = next_sample() {
-                self.prev = first;
-                self.curr = next_sample().unwrap_or(first);
-                self.primed = true;
-            } else {
-                out.fill(0);
-                return;
-            }
-        }
-
-        for frame in out.chunks_exact_mut(2) {
-            let p = self.phase as i32;
-            let inv = (RESAMPLE_DEN as i32) - p;
-            let l = (self.prev.0 as i32 * inv + self.curr.0 as i32 * p) / (RESAMPLE_DEN as i32);
-            let r = (self.prev.1 as i32 * inv + self.curr.1 as i32 * p) / (RESAMPLE_DEN as i32);
-            frame[0] = l.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            frame[1] = r.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-
-            self.phase += RESAMPLE_NUM;
-            while self.phase >= RESAMPLE_DEN {
-                self.phase -= RESAMPLE_DEN;
-                self.prev = self.curr;
-                self.curr = next_sample().unwrap_or((0, 0));
-            }
-        }
-    }
-}
 
 struct SharedAudio {
     mode: OpmSynthMode,
@@ -278,12 +223,10 @@ impl Drop for AudioOutput {
 
 #[cfg(target_os = "linux")]
 fn audio_worker(stream: PulseSimpleStream, shared: Arc<SharedAudio>) {
-    let mut resampler = Resampler::new();
+    let mut resampler = RationalResampler::new(OPM_SAMPLE_RATE, HOST_SAMPLE_RATE);
     let mut buf = vec![0i16; CHUNK_FRAMES * 2];
-    let mut synth_opm = Opm::new();
-    synth_opm.set_audio_enabled(true);
-    let mut synth_clock: u64 = 0;
-    let mut adpcm_lr: (i16, i16) = (0, 0);
+    let mut opm_player = EventPlayer::with_capacity(CoreOpm::new(), 1024);
+    let mut adpcm_player = SampleEventPlayer::with_capacity(1024);
     let mut adpcm_lpf_l = AdpcmLpf::new();
     let mut adpcm_lpf_r = AdpcmLpf::new();
     let mut prev_lpf_enabled = shared.adpcm_lpf_enabled.load(Ordering::Relaxed);
@@ -293,57 +236,33 @@ fn audio_worker(stream: PulseSimpleStream, shared: Arc<SharedAudio>) {
         match shared.mode {
             OpmSynthMode::Inline => {
                 let mut queue = shared.queue.lock().unwrap();
-                resampler.fill_chunk(&mut queue, &mut buf);
+                resampler.fill_interleaved(|| queue.pop_front(), &mut buf);
                 shared.queued_samples.store(queue.len(), Ordering::Relaxed);
             }
             OpmSynthMode::Offload => {
                 let produced = shared.produced_clock.load(Ordering::Acquire);
-                let mut events = shared.events.lock().unwrap();
-                let mut adpcm_events = shared.adpcm_events.lock().unwrap();
-                // Drop excess backlog if VM ever ran far ahead (e.g. pause/debugger).
-                if produced.saturating_sub(synth_clock) > MAX_OPM_SAMPLES as u64 {
-                    let skip_to = produced - MAX_OPM_SAMPLES as u64;
-                    while let Some(ev) = events.front() {
-                        if ev.sample_time <= skip_to {
-                            synth_opm.write_reg(ev.reg, ev.val);
-                            events.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    while let Some(ev) = adpcm_events.front() {
-                        if ev.sample_time <= skip_to {
-                            adpcm_lr = (ev.left, ev.right);
-                            adpcm_events.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    synth_clock = skip_to;
+                {
+                    let mut events = shared.events.lock().unwrap();
+                    opm_player.extend(events.drain(..));
                 }
-                resampler.fill_chunk_with(
+                {
+                    let mut adpcm_events = shared.adpcm_events.lock().unwrap();
+                    adpcm_player.extend(adpcm_events.drain(..));
+                }
+                // Drop excess backlog if VM ever ran far ahead (e.g. pause/debugger).
+                if produced.saturating_sub(opm_player.clock()) > MAX_OPM_SAMPLES as u64 {
+                    let skip_to = produced - MAX_OPM_SAMPLES as u64;
+                    opm_player.skip_to(skip_to);
+                    adpcm_player.advance_to(skip_to);
+                }
+                resampler.fill_interleaved(
                     || {
-                        if synth_clock >= produced {
+                        let clk = opm_player.clock();
+                        if clk >= produced {
                             return None;
                         }
-                        while let Some(ev) = events.front() {
-                            if ev.sample_time <= synth_clock {
-                                synth_opm.write_reg(ev.reg, ev.val);
-                                events.pop_front();
-                            } else {
-                                break;
-                            }
-                        }
-                        while let Some(ev) = adpcm_events.front() {
-                            if ev.sample_time <= synth_clock {
-                                adpcm_lr = (ev.left, ev.right);
-                                adpcm_events.pop_front();
-                            } else {
-                                break;
-                            }
-                        }
-                        synth_clock += 1;
-                        let (ol, or) = synth_opm.next_sample();
+                        let (ol, or) = opm_player.next_sample();
+                        let adpcm_lr = adpcm_player.advance_to(clk);
                         let lpf_on = shared.adpcm_lpf_enabled.load(Ordering::Relaxed);
                         if lpf_on != prev_lpf_enabled {
                             prev_lpf_enabled = lpf_on;
@@ -363,7 +282,7 @@ fn audio_worker(stream: PulseSimpleStream, shared: Arc<SharedAudio>) {
                     &mut buf,
                 );
                 shared.queued_samples.store(
-                    produced.saturating_sub(synth_clock) as usize,
+                    produced.saturating_sub(opm_player.clock()) as usize,
                     Ordering::Relaxed,
                 );
             }
@@ -518,7 +437,7 @@ mod tests {
 
     #[test]
     fn resampler_maintains_exact_62500_to_48000_ratio() {
-        let mut resampler = Resampler::new();
+        let mut resampler = RationalResampler::new(OPM_SAMPLE_RATE, HOST_SAMPLE_RATE);
         // 1 second of 62,500 Hz input -> 48,000 output frames.
         let mut queue: VecDeque<(i16, i16)> = (0..OPM_SAMPLE_RATE as usize)
             .map(|i| {
@@ -529,7 +448,7 @@ mod tests {
             .collect();
 
         let mut out = vec![0i16; HOST_SAMPLE_RATE as usize * 2];
-        resampler.fill_chunk(&mut queue, &mut out);
+        resampler.fill_interleaved(|| queue.pop_front(), &mut out);
 
         // Consumed almost the entire 1-second input buffer (within 2 samples for priming/rounding).
         assert!(queue.len() <= 2, "remaining input samples: {}", queue.len());
@@ -549,10 +468,10 @@ mod tests {
 
     #[test]
     fn resampler_decays_cleanly_to_silence_on_underrun() {
-        let mut resampler = Resampler::new();
+        let mut resampler = RationalResampler::new(OPM_SAMPLE_RATE, HOST_SAMPLE_RATE);
         let mut queue: VecDeque<(i16, i16)> = [(10_000, -10_000), (10_000, -10_000)].into();
         let mut out = vec![0i16; 32 * 2];
-        resampler.fill_chunk(&mut queue, &mut out);
+        resampler.fill_interleaved(|| queue.pop_front(), &mut out);
         assert_eq!(out[out.len() - 2], 0);
         assert_eq!(out[out.len() - 1], 0);
     }

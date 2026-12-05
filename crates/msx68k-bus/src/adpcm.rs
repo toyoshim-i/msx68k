@@ -1,43 +1,23 @@
-//! Oki MSM6258V ADPCM voice synthesizer (`$E92000`–`$E93FFF`, DMAC Channel 3).
+//! X68000 Oki MSM6258V ADPCM voice synthesizer (`$E92000`–`$E93FFF`, DMAC Channel 3).
 //!
-//! All X68000 ADPCM sample rates (`3,906.25` to `15,625 Hz`, from 4/8 MHz divided by 1024/768/512)
-//! are exact integer sub-multiples (`16, 12, 8, 6, 4`) of OPM's `62,500 Hz` sample rate (`160`
-//! 10 MHz cycles/sample), so ADPCM mixes cleanly into the same `62,500 Hz` stereo stream.
+//! Wraps [`fmpack::adpcm::Msm6258v`] and [`fmpack::adpcm::BiquadLpf`] with X68000's PPI Port C
+//! pan/rate/clock decoding, odd-byte bus fault semantics, and 62.5 kHz stereo mixing.
 
 use std::f32::consts::TAU;
 
+use fmpack::adpcm::{BiquadLpf, Msm6258v};
 use msx68k_cpu::BusFault;
 
 use crate::opm::{OpmSynthMode, CYCLES_PER_SAMPLE_10MHZ, OPM_SAMPLE_RATE};
 
-const STEP_SIZE_TABLE: [i32; 49] = [
-    16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
-    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
-    337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411,
-    1552,
-];
-
-const STEP_INDEX_ADJ: [isize; 16] = [
-    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
-];
-
 /// Timestamped ADPCM output level change for offloaded audio-thread mixing.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct AdpcmSampleEvent {
-    pub sample_time: u64,
-    pub left: i16,
-    pub right: i16,
-}
+pub type AdpcmSampleEvent = fmpack::util::SampleEvent;
 
-/// 2nd-order Butterworth biquad low-pass filter (`fc = 6,800 Hz`, `fs = 62,500 Hz`, `Q = 1/sqrt(2)`).
+/// X68000 2nd-order Butterworth biquad low-pass filter (`fc = 6,800 Hz`, `fs = 62,500 Hz`).
 ///
-/// Models the X68000 MSM6258V analog active reconstruction filter (`fc ≈ 0.85 * 15.625 kHz / 2`)
-/// using Direct Form II Transposed arithmetic.
+/// Thin wrapper over [`fmpack::adpcm::BiquadLpf::x68000_adpcm_62500hz`].
 #[derive(Debug, Clone, Copy)]
-pub struct AdpcmLpf {
-    z1: f32,
-    z2: f32,
-}
+pub struct AdpcmLpf(BiquadLpf);
 
 impl Default for AdpcmLpf {
     fn default() -> Self {
@@ -46,42 +26,23 @@ impl Default for AdpcmLpf {
 }
 
 impl AdpcmLpf {
-    // Precomputed for fc = 6,800 Hz, fs = 62,500 Hz, Q = 1 / sqrt(2):
-    // w0 = 2*pi*6800/62500, cos_w0 = 0.77530133, sin_w0 = 0.63159152,
-    // alpha = sin_w0 / sqrt(2) = 0.44660264, a0 = 1 + alpha = 1.44660264.
-    const B0: f32 = 0.077_664_27;
-    const B1: f32 = 0.155_328_54;
-    const B2: f32 = 0.077_664_27;
-    const A1: f32 = -1.071_892_6;
-    const A2: f32 = 0.382_549_67;
-
     pub const fn new() -> Self {
-        Self { z1: 0.0, z2: 0.0 }
+        Self(BiquadLpf::x68000_adpcm_62500hz())
     }
 
     #[inline]
     pub fn reset(&mut self) {
-        self.z1 = 0.0;
-        self.z2 = 0.0;
+        self.0.reset();
     }
 
     #[inline]
-    pub fn is_settled(&self) -> bool {
-        self.z1 == 0.0 && self.z2 == 0.0
+    pub const fn is_settled(&self) -> bool {
+        self.0.is_settled()
     }
 
     #[inline]
     pub fn process(&mut self, input: i16) -> i16 {
-        if input == 0 && self.z1.abs() < 1e-3 && self.z2.abs() < 1e-3 {
-            self.z1 = 0.0;
-            self.z2 = 0.0;
-            return 0;
-        }
-        let x = input as f32;
-        let y = Self::B0 * x + self.z1;
-        self.z1 = Self::B1 * x - Self::A1 * y + self.z2;
-        self.z2 = Self::B2 * x - Self::A2 * y;
-        y.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+        self.0.process(input)
     }
 }
 
@@ -200,19 +161,10 @@ impl CrtWhineSynth {
     }
 }
 
-/// Oki MSM6258V ADPCM state.
+/// X68000 Oki MSM6258V ADPCM peripheral state.
 #[derive(Debug, Clone)]
 pub struct Adpcm {
-    active: bool,
-    recording: bool,
-    /// Current latched byte from DMAC Ch3 (`$E92003`).
-    data_byte: u8,
-    has_byte: bool,
-    /// `true` when the low nibble was already consumed and the high nibble is pending.
-    high_nibble_next: bool,
-    /// Decoded 12-bit signed PCM value (`-2048..=2047`).
-    signal: i32,
-    step_index: usize,
+    core: Msm6258v,
     /// PPI Port C (`$E9A005`) pan/rate/clock bits.
     pan_left: bool,
     pan_right: bool,
@@ -240,13 +192,7 @@ impl Default for Adpcm {
 impl Adpcm {
     pub const fn new() -> Self {
         Self {
-            active: false,
-            recording: false,
-            data_byte: 0,
-            has_byte: false,
-            high_nibble_next: false,
-            signal: 0,
-            step_index: 0,
+            core: Msm6258v::new(),
             pan_left: false,  // PPI Port C default 0x0B -> bits 1..0 = 11 (muted)
             pan_right: false,
             period_10mhz: 640, // 8 MHz / 512 = 15,625 Hz default
@@ -291,13 +237,13 @@ impl Adpcm {
 
     #[inline]
     pub const fn is_active(&self) -> bool {
-        self.active
+        self.core.is_active()
     }
 
     /// Returns `true` when MSM6258V is asserting DMAC Channel 3 request (`DRQ`).
     #[inline]
     pub const fn dma_request(&self) -> bool {
-        self.active && !self.has_byte
+        self.core.dma_request()
     }
 
     pub fn set_audio_enabled(&mut self, enabled: bool) {
@@ -338,13 +284,7 @@ impl Adpcm {
 
     #[inline]
     fn refresh_lr(&mut self) {
-        if !self.active {
-            self.current_mono = 0;
-            self.current_lr = (0, 0);
-            return;
-        }
-        // Scale 12-bit signed (-2048..2047) by 8 -> -16384..16376 for clean OPM mix headroom.
-        let mono = (self.signal << 3) as i16;
+        let mono = self.core.signal_i16();
         self.current_mono = mono;
         self.current_lr = (
             if self.pan_left { mono } else { 0 },
@@ -353,51 +293,19 @@ impl Adpcm {
     }
 
     #[inline]
-    fn decode_nibble(&mut self, nibble: u8) {
-        let step = STEP_SIZE_TABLE[self.step_index];
-        let mut diff = step >> 3;
-        if (nibble & 1) != 0 {
-            diff += step >> 2;
-        }
-        if (nibble & 2) != 0 {
-            diff += step >> 1;
-        }
-        if (nibble & 4) != 0 {
-            diff += step;
-        }
-        if (nibble & 8) != 0 {
-            self.signal = (self.signal - diff).max(-2048);
-        } else {
-            self.signal = (self.signal + diff).min(2047);
-        }
-        self.step_index =
-            (self.step_index as isize + STEP_INDEX_ADJ[(nibble & 0x0F) as usize]).clamp(0, 48)
-                as usize;
-        self.refresh_lr();
-    }
-
-    #[inline]
     pub fn advance(&mut self, cycles_10mhz: u32) {
-        if self.active {
+        if self.core.is_active() {
             self.sample_sub = self.sample_sub.saturating_add(cycles_10mhz);
             while self.sample_sub >= self.period_10mhz {
                 self.sample_sub -= self.period_10mhz;
-                if self.has_byte {
-                    let nibble = if self.high_nibble_next {
-                        self.high_nibble_next = false;
-                        self.has_byte = false;
-                        self.data_byte >> 4
-                    } else {
-                        self.high_nibble_next = true;
-                        self.data_byte & 0x0F
-                    };
-                    self.decode_nibble(nibble);
+                if self.core.step_sample().is_some() {
+                    self.refresh_lr();
                     if self.audio_enabled && self.synth_mode == OpmSynthMode::Offload {
-                        self.events.push(AdpcmSampleEvent {
-                            sample_time: self.sample_clock,
-                            left: self.current_lr.0,
-                            right: self.current_lr.1,
-                        });
+                        self.events.push(AdpcmSampleEvent::new(
+                            self.sample_clock,
+                            self.current_lr.0,
+                            self.current_lr.1,
+                        ));
                     }
                 }
             }
@@ -470,7 +378,7 @@ impl Adpcm {
             });
         }
         if (a & 3) == 1 {
-            Ok(if self.active { 0xC0 } else { 0x40 })
+            Ok(self.core.read_status())
         } else {
             Ok(0xFF)
         }
@@ -485,39 +393,20 @@ impl Adpcm {
             });
         }
         if (a & 3) == 1 {
+            self.core.write_command(val);
             if (val & 0x01) != 0 {
-                self.active = false;
-                self.recording = false;
-                self.has_byte = false;
-                self.high_nibble_next = false;
-                self.signal = 0;
-                self.step_index = 0;
                 self.sample_sub = 0;
                 self.refresh_lr();
                 if self.audio_enabled && self.synth_mode == OpmSynthMode::Offload {
-                    self.events.push(AdpcmSampleEvent {
-                        sample_time: self.sample_clock,
-                        left: 0,
-                        right: 0,
-                    });
+                    self.events
+                        .push(AdpcmSampleEvent::new(self.sample_clock, 0, 0));
                 }
             } else if (val & 0x02) != 0 {
-                self.active = true;
-                self.recording = false;
-                self.has_byte = false;
-                self.high_nibble_next = false;
-                self.signal = 0;
-                self.step_index = 0;
                 self.sample_sub = 0;
                 self.refresh_lr();
-            } else if (val & 0x04) != 0 {
-                self.active = true;
-                self.recording = true;
             }
         } else if (a & 3) == 3 {
-            self.data_byte = val;
-            self.has_byte = true;
-            self.high_nibble_next = false;
+            self.core.write_data(val);
         }
         Ok(())
     }
@@ -533,19 +422,15 @@ mod tests {
         adpcm.set_ppi_port_c(0x08); // 8 MHz (bit4=0) / 512 (640 cycles), L+R unmuted
         assert!(!adpcm.dma_request());
 
-        // Start playback -> immediately requests first byte via DMAC Ch3.
         adpcm.write_u8(0xE92001, 0x02).unwrap();
         assert!(adpcm.dma_request());
 
-        // DMAC Ch3 writes byte -> clears request.
         adpcm.write_u8(0xE92003, 0x73).unwrap();
         assert!(!adpcm.dma_request());
 
-        // After 1 sample period (low nibble consumed), high nibble still pending -> no DRQ yet.
         adpcm.advance(640);
         assert!(!adpcm.dma_request());
 
-        // After 2nd sample period (high nibble consumed), DRQ re-asserts.
         adpcm.advance(640);
         assert!(adpcm.dma_request());
     }
@@ -554,7 +439,6 @@ mod tests {
     fn ppi_port_c_controls_rate_and_stereo_panning() {
         let mut adpcm = Adpcm::new();
         adpcm.set_audio_enabled(true);
-        // 4 MHz (bit4=1) / 1024 = 2560 cycles, Left only (bit 0 = 0, bit 1 = 1 -> 0x12)
         adpcm.set_ppi_port_c(0x12);
         adpcm.write_u8(0xE92001, 0x02).unwrap();
         adpcm.write_u8(0xE92003, 0x55).unwrap();
@@ -567,48 +451,21 @@ mod tests {
     }
 
     #[test]
-    fn biquad_lpf_preserves_dc_and_attenuates_high_frequency() {
-        // DC gain should converge to 1.0 (10000 -> ~10000).
-        let mut lpf = AdpcmLpf::new();
-        let mut y = 0i16;
-        for _ in 0..256 {
-            y = lpf.process(10_000);
-        }
-        assert!((9_995..=10_005).contains(&y), "DC output={y}");
-
-        // 15.625 kHz square wave (period = 4 samples at 62.5 kHz) should be strongly attenuated
-        // by the 6.8 kHz 2nd-order Butterworth filter (at least -12 dB -> peak < 3500).
-        lpf.reset();
-        let mut peak = 0i16;
-        for i in 0..256 {
-            let x = if (i & 2) == 0 { 10_000 } else { -10_000 };
-            let out = lpf.process(x);
-            if i >= 64 {
-                peak = peak.max(out.abs());
-            }
-        }
-        assert!(peak < 3_500, "15.625 kHz peak={peak} was not attenuated");
-    }
-
-    #[test]
     fn adpcm_lpf_can_be_toggled_dynamically_and_mixes_at_half_opm() {
         let mut adpcm = Adpcm::new();
         adpcm.set_audio_enabled(true);
-        adpcm.set_ppi_port_c(0x08); // 15.625 kHz, L+R
+        adpcm.set_ppi_port_c(0x08);
         adpcm.write_u8(0xE92001, 0x02).unwrap();
         adpcm.write_u8(0xE92003, 0x77).unwrap();
 
-        // With LPF ON (default), first 62.5 kHz sample after step is smoothed (< raw level).
         assert!(adpcm.lpf_enabled());
-        adpcm.advance(640); // decodes first nibble and pushes 4 samples
+        adpcm.advance(640);
         let raw_level = adpcm.current_mono;
         assert!(raw_level > 0);
         let mut out = vec![(2000i16, 2000i16); 4];
         adpcm.mix_into(&mut out);
-        // OPM 2000 >> 1 = 1000; filtered ADPCM first sample is smaller than raw_level.
         assert!(out[0].0 > 1000 && out[0].0 < 1000 + raw_level);
 
-        // Toggle LPF OFF dynamically -> subsequent samples output raw level directly.
         adpcm.set_lpf_enabled(false);
         assert!(!adpcm.lpf_enabled());
         adpcm.advance(160);
